@@ -1,0 +1,36 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ZNote",
+  "version": "0.1.0",
+  "identifier": "com.znote.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "ZNote",
+        "hiddenTitle": true,
+        "width": 1200,
+        "height": 800,
+        "dragDropEnabled": false,
+        "minWidth": 760,
+        "minHeight": 540,
+        "backgroundColor": "#f6f7fa"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' customprotocol:; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app", "dmg"],
+    "category": "Productivity",
+    "icon": ["icons/icon.png", "icons/icon.icns"]
+  }
+}
