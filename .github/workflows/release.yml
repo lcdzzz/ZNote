@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: macos-arm64
+            run_rust_tests: true
+          - target: x86_64-apple-darwin
+            arch: macos-x64
+            run_rust_tests: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate tag matches project version
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          TAURI_VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          CARGO_VERSION="$(awk -F'"' '/^version = /{print $2; exit}' src-tauri/Cargo.toml)"
+
+          echo "Tag: ${GITHUB_REF_NAME} -> ${TAG_VERSION}"
+          echo "package.json: ${PKG_VERSION}"
+          echo "tauri.conf.json: ${TAURI_VERSION}"
+          echo "Cargo.toml: ${CARGO_VERSION}"
+
+          if [[ "${TAG_VERSION}" != "${PKG_VERSION}" || "${TAG_VERSION}" != "${TAURI_VERSION}" || "${TAG_VERSION}" != "${CARGO_VERSION}" ]]; then
+            echo "::error::Tag version (${TAG_VERSION}) does not match package.json (${PKG_VERSION}), tauri.conf.json (${TAURI_VERSION}), or Cargo.toml (${CARGO_VERSION})."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run frontend tests and typecheck
+        run: |
+          npm test
+          npm run build
+
+      - name: Run Rust tests
+        if: matrix.run_rust_tests
+        run: npm run desktop:test
+
+      - name: Build macOS application bundle
+        run: npm run desktop:build -- --target ${{ matrix.target }} --bundles app
+
+      - name: Package release archives
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME}"
+          APP_PATH="src-tauri/target/${TARGET}/release/bundle/macos/ZNote.app"
+          OUT_DIR="release-artifacts"
+          ZIP_PATH="${OUT_DIR}/ZNote-${VERSION}-${ARCH}.zip"
+          DMG_PATH="${OUT_DIR}/ZNote-${VERSION}-${ARCH}.dmg"
+          DMG_STAGE="$(mktemp -d)"
+
+          if [[ ! -d "${APP_PATH}" ]]; then
+            echo "::error::Expected app bundle not found at ${APP_PATH}"
+            exit 1
+          fi
+
+          mkdir -p "${OUT_DIR}"
+
+          # Package .app into a macOS-safe zip preserving bundle metadata and symlinks
+          ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "${ZIP_PATH}"
+
+          # Build a clean compressed .dmg with Applications symlink (no Finder AppleScript dependency)
+          cp -R "${APP_PATH}" "${DMG_STAGE}/ZNote.app"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+          hdiutil create \
+            -volname "ZNote ${VERSION}" \
+            -srcfolder "${DMG_STAGE}" \
+            -ov \
+            -format UDZO \
+            "${DMG_PATH}"
+          rm -rf "${DMG_STAGE}"
+
+          ls -lh "${OUT_DIR}"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: znote-${{ matrix.arch }}
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: znote-*
+          merge-multiple: true
+          path: dist-release
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist-release
+          sha256sum ZNote-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" dist-release/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "ZNote ${GITHUB_REF_NAME}" \
+            --generate-notes
