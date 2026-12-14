@@ -80,13 +80,16 @@ export const api = {
   select: () => invoke<string | null>('select_library'),
   recentLibraries: () => invoke<string[]>('recent_libraries'),
   switchLibrary: (path: string) => invoke<string>('switch_library', { path }),
+  removeRecentLibrary: (path: string) => invoke<string[]>('remove_recent_library', { path }),
+  revealLibrary: () => invoke<void>('reveal_library'),
   officeSearchData: (path: string) => invoke<string | null>('read_office_search', { path }),
   entries: () => invoke<Entry[]>('list_entries'),
   create: (parent: string, name: string, kind: NewEntryKind | NewFileFormat, bytes: Uint8Array = new Uint8Array()) =>
     invoke<string>('create_entry', { parent, name, kind, data: toBase64(bytes) }),
   createDraft: (parent: string, name: string, bytes: Uint8Array) =>
     invoke<string>('create_entry', { parent, name, kind: 'draft', data: toBase64(bytes) }),
-  createUntitled: (parent: string) => invoke<string>('create_untitled', { parent }),
+  createUntitled: (parent: string, format: NewFileFormat = 'txt', bytes?: Uint8Array) =>
+    invoke<string>('create_untitled', { parent, format, data: bytes ? toBase64(bytes) : undefined }),
   async read(path: string) {
     const { data, version, text } = await invoke<{ data: string; version: string; text?: string }>('read_document', { path })
     return { bytes: fromBase64(data), version, text }

@@ -25,6 +25,7 @@ import { useFindShortcut } from './documentFind'
 import FindBar from './FindBar'
 import WordCount from './WordCount'
 import { WrapButton, type TextWrap } from './viewControls'
+import { noteViewMemory, type ScrollPosition } from './scrollMemory'
 import { countMarkdownWords, createMarkdownParser, literalMatches, markdownPreview, requiresSource } from './markdownTools'
 import { countWordChunks, countWords } from './textMetrics'
 import type { SourceEditorHandle } from './SourceEditor'
@@ -179,7 +180,8 @@ export default function NoteEditor(props: Props) {
   const { path } = props
   const original = useMemo(() => new TextDecoder().decode(props.bytes), [props.bytes])
   const originalRequiresSource = useMemo(() => requiresSource(original), [original])
-  const [source, setSource] = useState(originalRequiresSource)
+  const savedView = useMemo(() => noteViewMemory.get(path), [path])
+  const [source, setSource] = useState(originalRequiresSource || !!savedView?.source)
   const [previewOnly, setPreviewOnly] = useState(originalRequiresSource)
   const visualParser = useMemo(createMarkdownParser, [path])
   const [markdown, setMarkdown] = useState(original)
@@ -196,9 +198,11 @@ export default function NoteEditor(props: Props) {
   const input = useRef<HTMLInputElement>(null)
   const filePicker = useRef<HTMLInputElement>(null)
   const sourceEditor = useRef<SourceEditorHandle>(null)
+  const noteScrollRef = useRef<HTMLDivElement>(null)
+  const restoringVisualScroll = useRef(false)
   const currentText = useRef(original)
   const sourceEdited = useRef(originalRequiresSource)
-  const sourceCaret = useRef(0)
+  const sourceCaret = useRef(savedView?.sourceCaret ?? 0)
   const callbacks = useRef(props)
   callbacks.current = props
   const addingFiles = useRef(false)
@@ -322,11 +326,45 @@ export default function NoteEditor(props: Props) {
     })
   }
 
+  useEffect(() => {
+    if (!editor || source || props.target) return
+    const saved = noteViewMemory.get(path)?.visual
+    const container = noteScrollRef.current
+    if (!saved || !container) return
+    restoringVisualScroll.current = true
+    container.scrollTop = saved.top
+    container.scrollLeft = saved.left
+    let frame2 = 0
+    const frame1 = requestAnimationFrame(() => {
+      if (restoringVisualScroll.current) {
+        container.scrollTop = saved.top
+        container.scrollLeft = saved.left
+      }
+      frame2 = requestAnimationFrame(() => {
+        if (restoringVisualScroll.current) {
+          container.scrollTop = saved.top
+          container.scrollLeft = saved.left
+        }
+        restoringVisualScroll.current = false
+      })
+    })
+    return () => {
+      cancelAnimationFrame(frame1)
+      cancelAnimationFrame(frame2)
+      restoringVisualScroll.current = false
+    }
+  }, [editor, source, path, props.target])
+
+  function rememberNoteView(patch: Partial<{ source: boolean; visual: ScrollPosition; sourceScroll: ScrollPosition; sourceCaret: number }>) {
+    noteViewMemory.set(path, { ...noteViewMemory.get(path), ...patch })
+  }
+
   function switchSource(next = !source) {
     if (!editor || source === next || addingFiles.current) return
     setCurrentMatch(0)
     setTableTools(false)
     setSource(next)
+    rememberNoteView({ source: next })
     if (next) {
       editor.setEditable(false, false)
       setMarkdown(currentText.current)
@@ -336,6 +374,7 @@ export default function NoteEditor(props: Props) {
     }
 
     sourceCaret.current = sourceEditor.current?.caret() ?? sourceCaret.current
+    rememberNoteView({ sourceCaret: sourceCaret.current })
     const text = currentText.current
     let readOnly = requiresSource(text)
     if (sourceEdited.current) {
@@ -378,7 +417,7 @@ export default function NoteEditor(props: Props) {
     if (!editor || from === undefined || to === undefined) return
     const frame = requestAnimationFrame(() => {
       if (source) sourceEditor.current?.reveal(from, to)
-      else editor.view.dom.querySelector('.current-match')?.scrollIntoView({ block: 'nearest' })
+      else editor.view.dom.querySelector('.current-match')?.scrollIntoView({ block: 'center' })
     })
     return () => cancelAnimationFrame(frame)
   }, [editor, from, to, source, props.target])
@@ -568,7 +607,14 @@ export default function NoteEditor(props: Props) {
           value: replacement, canReplace: matches.length > 0, canReplaceAll: matches.length > 0,
           onChange: setReplacement, onReplace: replaceMatches,
         } : undefined} />}
-      <div className={source ? 'note-scroll source-workspace' : 'note-scroll'} data-wrap={props.textWrap.wrap} onDragOver={event => {
+      <div ref={noteScrollRef} className={source ? 'note-scroll source-workspace' : 'note-scroll'} data-wrap={props.textWrap.wrap}
+        onScroll={event => {
+          if (source || restoringVisualScroll.current) return
+          const el = event.currentTarget
+          if (el.clientHeight > 0) rememberNoteView({ visual: { top: el.scrollTop, left: el.scrollLeft } })
+        }}
+        onWheel={() => { restoringVisualScroll.current = false }}
+        onDragOver={event => {
         if (!props.readOnly && (source || !previewOnly) && event.dataTransfer.types.includes('Files')) event.preventDefault()
       }} onDrop={event => {
         if (props.readOnly) return
@@ -579,6 +625,8 @@ export default function NoteEditor(props: Props) {
           {!source && !props.readOnly && previewOnly && <p className="source-hint">可视预览 · 切换到「源码」可编辑并保留原有格式。</p>}
           {source && <SourceEditor matches={sourceMatches} matchIndex={index} text={markdown} wrap={props.textWrap.wrap} readOnly={props.readOnly} scale={props.scale} editorRef={sourceEditor}
             selection={activeSourceMatch ? { anchor: activeSourceMatch.from, head: activeSourceMatch.to } : { anchor: sourceCaret.current }}
+            initialScroll={activeSourceMatch || props.target ? undefined : noteViewMemory.get(path)?.sourceScroll}
+            onScrollChange={pos => rememberNoteView({ sourceScroll: pos, sourceCaret: sourceEditor.current?.caret() ?? sourceCaret.current })}
             onChange={updateSource} onSelectionChange={setSourceSelection} onPasteFiles={receiveFiles.current} />}
           <div hidden={source} onClick={event => {
             const anchor = (event.target as HTMLElement).closest('a')

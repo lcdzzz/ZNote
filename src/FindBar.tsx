@@ -31,7 +31,7 @@ export default function FindBar({ input, query, index, count, onChange, onNext, 
             onNext(event.shiftKey ? -1 : 1)
           }
         }} />
-      <span role="status">{count ? `${index + 1} / ${count}` : query ? '无匹配' : '0 项'}</span>
+      <span role="status">{count ? `${index + 1} / ${count} 处` : query ? '0 处匹配' : '0 处'}</span>
       <button type="button" className="icon-button" aria-label="上一处" disabled={!count} onClick={() => onNext(-1)}><ChevronUp size={16} /></button>
       <button type="button" className="icon-button" aria-label="下一处" disabled={!count} onClick={() => onNext(1)}><ChevronDown size={16} /></button>
       <button type="button" className="icon-button" aria-label="关闭查找" onClick={onClose}><X size={16} /></button>

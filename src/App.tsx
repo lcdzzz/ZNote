@@ -15,6 +15,9 @@ import { nextListIndex } from './listNavigation'
 import { searchLibrary } from './librarySearch'
 import { literalMatches } from './textSearch'
 import ThemePicker from './ThemePicker'
+import {
+  WorkspaceBadge, WorkspacePopover, WorkspaceTrigger, loadPinnedWorkspaces, savePinnedWorkspaces,
+} from './WorkspaceSwitcher'
 import { SeasonAmbient, SeasonIcon } from './SeasonDecor'
 import CommandPalette, { type PaletteCommand } from './CommandPalette'
 import ShortcutsDialog from './ShortcutsDialog'
@@ -40,7 +43,7 @@ type Modal =
   | { type: 'delete-trash'; item: TrashItem | null }
 
 const emptyHits: SearchHit[] = []
-const names: Record<NewEntryKind, string> = { note: '文件', sheet: '文件', folder: '文件夹' }
+const names: Record<NewEntryKind, string> = { note: '笔记', sheet: '表格', folder: '文件夹' }
 const dateTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
 const sidebarWidthKey = 'znote.sidebarWidth'
 const minSidebarWidth = 190
@@ -58,9 +61,9 @@ const allDocuments = (entries: Entry[]): Entry[] =>
   entries.flatMap(entry => entry.kind === 'folder' ? allDocuments(entry.children) : [entry])
 
 const quickFormats: { format: NewFileFormat; label: string; desc: string; kind: 'note' | 'sheet' | 'text' }[] = [
+  { format: 'txt', label: '纯文本', desc: '.txt 默认', kind: 'text' },
   { format: 'md', label: 'Markdown', desc: '.md 笔记', kind: 'note' },
   { format: 'xlsx', label: 'Excel 表格', desc: '.xlsx 推荐', kind: 'sheet' },
-  { format: 'txt', label: '纯文本', desc: '.txt 文本', kind: 'text' },
   { format: 'csv', label: 'CSV 数据', desc: '.csv 表格', kind: 'sheet' },
   { format: 'json', label: 'JSON', desc: '.json 配置', kind: 'text' },
   { format: 'sql', label: 'SQL', desc: '.sql 查询', kind: 'text' },
@@ -128,14 +131,21 @@ export default function App() {
   const openFirstResult = useRef('')
   const [target, setTarget] = useState<SearchTarget>()
   const [recentLibraries, setRecentLibraries] = useState<string[]>([])
+  const [pinnedWorkspaces, setPinnedWorkspaces] = useState<string[]>(loadPinnedWorkspaces)
   const searchInput = useRef<HTMLInputElement>(null)
   const queryRef = useRef('')
   const [searchIndex, setSearchIndex] = useState(0)
   const [headings, setHeadings] = useState<Heading[]>([])
-  const [menu, setMenu] = useState<{ type: 'create' } | { type: 'entry'; entry: Entry } | { type: 'tab'; path: string; x: number; y: number } | null>(null)
+  const [menu, setMenu] = useState<
+    | { type: 'create' }
+    | { type: 'entry'; entry: Entry }
+    | { type: 'tab'; path: string; x: number; y: number }
+    | { type: 'workspace'; anchor: 'sidebar' | 'topbar' }
+    | null
+  >(null)
   const [modal, setModal] = useState<Modal | null>(null)
   const [input, setInput] = useState('')
-  const [newFormat, setNewFormat] = useState<NewFileFormat>('md')
+  const [newFormat, setNewFormat] = useState<NewFileFormat>('txt')
   const [versions, setVersions] = useState<HistoryItem[]>([])
   const [trash, setTrash] = useState<TrashItem[]>([])
   const [dragged, setDragged] = useState('')
@@ -236,8 +246,9 @@ export default function App() {
     if (!desktop) return
     void api.current().then(async path => {
       if (path) {
-        const list = await refresh()
+        const [list, recentsList] = await Promise.all([refresh(), api.recentLibraries().catch(() => [] as string[])])
         setRoot(path)
+        setRecentLibraries(recentsList)
         await restoreLibraryWorkspace(path, list)
       }
     }).catch(error => setError(explain(error))).finally(() => setInitializing(false))
@@ -692,9 +703,44 @@ export default function App() {
     showToast(already ? '已取消收藏' : '已添加到收藏夹')
   }
 
-  function showLibraries() {
-    prompt({ type: 'libraries' })
+  function toggleWorkspaceMenu(anchor?: 'sidebar' | 'topbar') {
+    const resolvedAnchor = anchor ?? (sideVisible ? 'sidebar' : 'topbar')
+    setMenu(current => {
+      if (current?.type === 'workspace' && (!anchor || current.anchor === resolvedAnchor)) return null
+      return { type: 'workspace', anchor: resolvedAnchor }
+    })
     void api.recentLibraries().then(setRecentLibraries).catch(error => setError(explain(error)))
+  }
+
+  function togglePinnedWorkspacePath(path: string) {
+    setPinnedWorkspaces(current => {
+      const next = current.includes(path) ? current.filter(item => item !== path) : [path, ...current]
+      savePinnedWorkspaces(next)
+      return next
+    })
+  }
+
+  async function removeRecentWorkspace(path: string) {
+    try {
+      const updated = await api.removeRecentLibrary(path)
+      setRecentLibraries(updated)
+      setPinnedWorkspaces(current => {
+        const next = current.filter(item => item !== path)
+        savePinnedWorkspaces(next)
+        return next
+      })
+    } catch (error) {
+      setError(explain(error))
+    }
+  }
+
+  async function revealCurrentWorkspace() {
+    setMenu(null)
+    try {
+      await api.revealLibrary()
+    } catch (error) {
+      setError(explain(error))
+    }
   }
 
   async function pickLibrary(recent?: string) {
@@ -704,19 +750,20 @@ export default function App() {
       const path = recent ? await api.switchLibrary(recent) : await api.select()
       if (!path) return
       setModal(null)
+      setMenu(null)
       if (path === root) return
       showDocument(null)
       setRoot(path)
       setSelected(null)
       updateSearch('')
       setEntries([])
-      setMenu(null)
       setExpanded(new Set())
       setSideMode('tree')
       setSideVisible(true)
       setTrash([])
       setVersions([])
-      const list = await refresh()
+      const [list, recentsList] = await Promise.all([refresh(), api.recentLibraries().catch(() => [] as string[])])
+      setRecentLibraries(recentsList)
       await restoreLibraryWorkspace(path, list)
       showToast(`已切换到「${nameOf(path) || path}」`)
     }, true)
@@ -751,7 +798,7 @@ export default function App() {
   function prompt(next: Modal, value = '') {
     setMenu(null)
     setInput(value)
-    if (next.type === 'create') setNewFormat(next.kind === 'sheet' ? 'xlsx' : 'md')
+    if (next.type === 'create') setNewFormat(next.kind === 'sheet' ? 'xlsx' : 'txt')
     if (next.type !== 'reload' && status !== 'error') setError('')
     setModal(next)
   }
@@ -801,6 +848,9 @@ export default function App() {
       setFocusMode(false)
       setSideVisible(true)
       requestAnimationFrame(() => { searchInput.current?.focus(); searchInput.current?.select() })
+    } else if (key === 'o' && !event.shiftKey && root) {
+      event.preventDefault()
+      toggleWorkspaceMenu()
     } else if ((key === 'o' && event.shiftKey) || (key === 'p' && !event.shiftKey)) {
       event.preventDefault()
       prompt({ type: 'quick', initialQuery: '' })
@@ -839,14 +889,16 @@ export default function App() {
     return selected.kind === 'folder' ? selected.path : parentOf(selected.path)
   }
 
-  function create(kind: NewEntryKind, name?: string) {
+  function create(kind: NewEntryKind, name?: string, explicitFormat?: NewFileFormat) {
     if (name !== undefined && !name.trim()) return
     void run(async () => {
       await flush()
-      const format = kind === 'folder' ? 'folder' : newFormat
+      const format: NewEntryKind | NewFileFormat = kind === 'folder'
+        ? 'folder'
+        : (explicitFormat ?? (name === undefined ? 'txt' : newFormat))
       const bytes = format === 'xlsx' ? await (await import('./workbook')).createWorkbook() : undefined
       const path = name === undefined
-        ? await api.createUntitled(destination())
+        ? await api.createUntitled(destination(), format === 'folder' ? 'txt' : format, bytes)
         : await api.create(destination(), name, format, bytes)
       await refresh()
       reveal(path)
@@ -1128,8 +1180,9 @@ export default function App() {
   const validRecents = recents.filter(item => documentSet.has(item.path))
 
   const paletteCommands: PaletteCommand[] = useMemo(() => [
-    { id: 'quick-note', label: '一键新建未命名笔记', detail: '立即在当前目录创建并开始写作', shortcut: '⌘⇧N', icon: <Sparkles size={15} />, run: () => create('note') },
-    { id: 'new-file', label: '新建文件（自选格式）', detail: '支持 Markdown、Excel、文本与代码', shortcut: '⌘N', icon: <FilePlus2 size={15} />, run: () => prompt({ type: 'create', kind: 'note' }) },
+    { id: 'quick-note', label: '一键新建未命名笔记 (.txt)', detail: '立即在当前目录创建默认纯文本笔记', shortcut: '⌘⇧N', icon: <Sparkles size={15} />, run: () => create('note', undefined, 'txt') },
+    { id: 'quick-md', label: '一键新建 Markdown 笔记 (.md)', detail: '立即在当前目录创建未命名 Markdown', icon: <FileText size={15} />, run: () => create('note', undefined, 'md') },
+    { id: 'new-file', label: '新建笔记（自选格式）', detail: '默认 .txt，可选 Markdown、Excel 与代码', shortcut: '⌘N', icon: <FilePlus2 size={15} />, run: () => prompt({ type: 'create', kind: 'note' }) },
     { id: 'new-sheet', label: '新建 Excel 表格', detail: '创建 .xlsx 电子表格', icon: <FileSpreadsheet size={15} />, run: () => prompt({ type: 'create', kind: 'sheet' }) },
     { id: 'new-folder', label: '新建文件夹', detail: '在当前目录创建子目录', icon: <FolderPlus size={15} />, run: () => prompt({ type: 'create', kind: 'folder' }) },
     { id: 'search', label: '全文搜索笔记库', detail: '搜索文件名、正文、表格与 PDF', shortcut: '⌘⇧F', icon: <Search size={15} />, run: () => { setFocusMode(false); setSideVisible(true); requestAnimationFrame(() => { searchInput.current?.focus(); searchInput.current?.select() }) } },
@@ -1140,7 +1193,7 @@ export default function App() {
     { id: 'zoom-reset', label: '恢复默认显示比例 (100%)', shortcut: '⌘0', icon: <Maximize2 size={15} />, run: () => { setTextZoom(100); setMediaZoom(100) } },
     { id: 'theme', label: '切换外观主题', detail: `当前：${themes[theme]} · ${seasons[season]}`, icon: <Palette size={15} />, run: () => prompt({ type: 'theme' }) },
     { id: 'history', label: '查看当前文件历史版本', icon: <History size={15} />, disabled: !editableOpen, run: () => showHistory() },
-    { id: 'libraries', label: '切换笔记库文件夹', detail: root ?? undefined, icon: <Folders size={15} />, run: () => showLibraries() },
+    { id: 'libraries', label: '切换工作区', detail: root ?? undefined, shortcut: '⌘O', icon: <Folders size={15} />, run: () => toggleWorkspaceMenu() },
     { id: 'trash', label: '打开回收站', icon: <Trash2 size={15} />, run: () => showTrash() },
     { id: 'shortcuts', label: '查看所有快捷键', icon: <Keyboard size={15} />, run: () => prompt({ type: 'shortcuts' }) },
   ], [focusMode, document, openKind, sideVisible, isCurrentPinned, wrap, theme, season, editableOpen, root])
@@ -1170,6 +1223,32 @@ export default function App() {
             <button className="icon-button collapse" aria-label="隐藏侧栏" title="隐藏侧栏 ⌘⇧L" onClick={() => setSideVisible(false)}><PanelLeft size={16} /></button>
           </div>
           {root && <>
+            <div className="workspace-switcher-host">
+              <WorkspaceTrigger
+                root={root}
+                open={menu?.type === 'workspace' && menu.anchor === 'sidebar'}
+                busy={busy}
+                onToggle={() => toggleWorkspaceMenu('sidebar')}
+              />
+              {menu?.type === 'workspace' && menu.anchor === 'sidebar' && (
+                <WorkspacePopover
+                  anchor="sidebar"
+                  root={root}
+                  recents={recentLibraries}
+                  pinned={pinnedWorkspaces}
+                  busy={busy}
+                  onSelect={path => {
+                    if (path === root) setMenu(null)
+                    else void pickLibrary(path)
+                  }}
+                  onOpenOther={() => { setMenu(null); void pickLibrary() }}
+                  onTogglePin={togglePinnedWorkspacePath}
+                  onRemove={path => void removeRecentWorkspace(path)}
+                  onReveal={() => void revealCurrentWorkspace()}
+                  onClose={() => setMenu(null)}
+                />
+              )}
+            </div>
             <div className="search-box">
               <Search size={15} />
               <input ref={searchInput} aria-label="搜索笔记库" title="搜索笔记库 ⌘⇧F"
@@ -1201,12 +1280,13 @@ export default function App() {
               </button>
               <div className="sidebar-add">
                 <div className="create-split">
-                  <button className="icon-button" disabled={busy} aria-label="一键新建笔记" title="一键新建未命名笔记 ⌘⇧N" onClick={() => create('note')}><Plus size={16} /></button>
+                  <button className="icon-button" disabled={busy} aria-label="一键新建笔记" title="一键新建未命名笔记 (.txt) ⌘⇧N" onClick={() => create('note', undefined, 'txt')}><Plus size={16} /></button>
                   <button className="icon-button menu-trigger" aria-expanded={menu?.type === 'create'} aria-label="更多新建选项" title="更多新建选项" onClick={() => setMenu(menu?.type === 'create' ? null : { type: 'create' })}><ChevronDown size={13} /></button>
                 </div>
                 {menu?.type === 'create' && <div className="popover new-popover">
-                  <button onClick={() => { setMenu(null); create('note') }}><Sparkles size={14} /> 快速新建笔记 <kbd>⌘⇧N</kbd></button>
-                  <button onClick={() => prompt({ type: 'create', kind: 'note' })}><FilePlus2 size={14} /> 新建文件… <kbd>⌘N</kbd></button>
+                  <button onClick={() => { setMenu(null); create('note', undefined, 'txt') }}><Sparkles size={14} /> 快速新建文本 (.txt) <kbd>⌘⇧N</kbd></button>
+                  <button onClick={() => { setMenu(null); create('note', undefined, 'md') }}><FileText size={14} /> 快速新建 Markdown (.md)</button>
+                  <button onClick={() => prompt({ type: 'create', kind: 'note' })}><FilePlus2 size={14} /> 新建笔记（选格式）… <kbd>⌘N</kbd></button>
                   <button onClick={() => prompt({ type: 'create', kind: 'sheet' })}><FileSpreadsheet size={14} /> 新建表格…</button>
                   <button onClick={() => prompt({ type: 'create', kind: 'folder' })}><FolderPlus size={14} /> 新建文件夹…</button>
                 </div>}
@@ -1305,9 +1385,42 @@ export default function App() {
               <button className="icon-button" title="前进 ⌘]" aria-label="前进" disabled={navIndex < 0 || navIndex >= navHistory.length - 1 || busy} onClick={() => navigateHistory(1)}><ArrowRight size={15} /></button>
             </div>
           )}
+          {root && (
+            <div className="breadcrumbs-workspace-host">
+              <button
+                className={'library-picker menu-trigger' + (menu?.type === 'workspace' && menu.anchor === 'topbar' ? ' is-open' : '')}
+                title={`切换工作区 (⌘O) · ${root}`}
+                aria-label="切换工作区"
+                aria-expanded={menu?.type === 'workspace' && menu.anchor === 'topbar'}
+                aria-haspopup="listbox"
+                disabled={busy}
+                onClick={() => toggleWorkspaceMenu('topbar')}
+              >
+                <WorkspaceBadge path={root} size="sm" />
+                <span>{nameOf(root) || root}</span>
+                <ChevronDown size={13} />
+              </button>
+              {menu?.type === 'workspace' && menu.anchor === 'topbar' && (
+                <WorkspacePopover
+                  anchor="topbar"
+                  root={root}
+                  recents={recentLibraries}
+                  pinned={pinnedWorkspaces}
+                  busy={busy}
+                  onSelect={path => {
+                    if (path === root) setMenu(null)
+                    else void pickLibrary(path)
+                  }}
+                  onOpenOther={() => { setMenu(null); void pickLibrary() }}
+                  onTogglePin={togglePinnedWorkspacePath}
+                  onRemove={path => void removeRecentWorkspace(path)}
+                  onReveal={() => void revealCurrentWorkspace()}
+                  onClose={() => setMenu(null)}
+                />
+              )}
+            </div>
+          )}
           <nav className="breadcrumbs" aria-label="当前文件路径">
-            {root && <button className="library-picker" title={`切换笔记库 · ${root}`} aria-label="切换笔记库" aria-haspopup="dialog" disabled={busy}
-              onClick={showLibraries}><Folders size={15} /><span>{nameOf(root) || root}</span><ChevronDown size={13} /></button>}
             {pathParts.map((part, index) => {
               const isLast = index === pathParts.length - 1
               const folderPath = pathParts.slice(0, index + 1).join('/')
@@ -1391,10 +1504,10 @@ export default function App() {
             <button
               type="button"
               className="icon-button tab-add"
-              title="一键新建未命名笔记 ⌘⇧N"
+              title="一键新建未命名笔记 (.txt) ⌘⇧N"
               aria-label="新建未命名笔记"
               disabled={busy}
-              onClick={() => create('note')}
+              onClick={() => create('note', undefined, 'txt')}
             >
               <Plus size={14} />
             </button>
@@ -1442,15 +1555,15 @@ export default function App() {
               </div>
 
               <div className="home-actions">
-                <button className="home-action-card is-primary" disabled={busy} onClick={() => create('note')}>
+                <button className="home-action-card is-primary" disabled={busy} onClick={() => create('note', undefined, 'txt')}>
                   <span className="home-action-icon"><Sparkles size={17} /></span>
                   <strong>一键写笔记</strong>
-                  <span>立即创建未命名 Markdown</span>
+                  <span>立即创建未命名文本 (.txt)</span>
                 </button>
                 <button className="home-action-card" disabled={busy} onClick={() => prompt({ type: 'create', kind: 'note' })}>
                   <span className="home-action-icon"><FilePlus2 size={17} /></span>
-                  <strong>新建文件…</strong>
-                  <span>支持 MD / 文本 / 代码格式</span>
+                  <strong>新建笔记…</strong>
+                  <span>默认 .txt，可选 MD / 代码</span>
                 </button>
                 <button className="home-action-card" disabled={busy} onClick={() => prompt({ type: 'create', kind: 'sheet' })}>
                   <span className="home-action-icon"><FileSpreadsheet size={17} /></span>
@@ -1587,14 +1700,6 @@ export default function App() {
         )}
       </main>
 
-      {modal?.type === 'libraries' && <Dialog title="切换笔记库" onClose={closeModal} error={error}>
-        <p className="dialog-detail library-current"><strong>当前笔记库</strong><span>{root}</span></p>
-        <div className="dialog-list">
-          {recentLibraries.filter(path => path !== root).map(path => <button key={path} className="quick-row" disabled={busy}
-            onClick={() => void pickLibrary(path)}><FolderOpen size={17} /><span>{nameOf(path) || path}<small>{path}</small></span></button>)}
-        </div>
-        <div className="dialog-actions"><button className="primary" disabled={busy} onClick={() => void pickLibrary()}><FolderOpen size={16} />选择文件夹…</button></div>
-      </Dialog>}
       {modal?.type === 'theme' && (
         <ThemePicker
           value={theme}
@@ -1606,8 +1711,13 @@ export default function App() {
         />
       )}
       {modal?.type === 'shortcuts' && <ShortcutsDialog onClose={closeModal} />}
-      {modal?.type === 'create' && <Dialog title={`新建${names[modal.kind]}`} onClose={closeModal} error={error} onSubmit={event => { event.preventDefault(); create(modal.kind, input) }}>
-        <label className="field">名称<input autoFocus value={input} onChange={event => { setInput(event.target.value); if (status !== 'error') setError('') }} placeholder={`输入${names[modal.kind]}名称`} /></label>
+      {modal?.type === 'create' && <Dialog title={`新建${names[modal.kind]}`} onClose={closeModal} error={error} onSubmit={event => {
+        event.preventDefault()
+        if (modal.kind === 'folder') create('folder', input)
+        else if (input.trim()) create(modal.kind, input, newFormat)
+        else create(modal.kind, undefined, newFormat)
+      }}>
+        <label className="field">名称<input autoFocus value={input} onChange={event => { setInput(event.target.value); if (status !== 'error') setError('') }} placeholder={modal.kind === 'folder' ? '输入文件夹名称' : `输入${names[modal.kind]}名称（留空则自动命名）`} /></label>
         {modal.kind !== 'folder' && <>
           <div className="format-chips" role="group" aria-label="常用格式快捷选择">
             {quickFormats.map(item => (
@@ -1623,14 +1733,14 @@ export default function App() {
             ))}
           </div>
           <label className="field">更多文件格式<select value={newFormat} onChange={event => setNewFormat(event.target.value as NewFileFormat)}>
-            <optgroup label="常用"><option value="md">Markdown (.md)</option><option value="txt">文本 (.txt)</option><option value="xlsx">Excel 表格 (.xlsx，推荐)</option></optgroup>
+            <optgroup label="常用"><option value="txt">文本 (.txt，默认)</option><option value="md">Markdown (.md)</option><option value="xlsx">Excel 表格 (.xlsx，推荐)</option></optgroup>
             <optgroup label="数据交换"><option value="csv">逗号分隔表格 (.csv)</option><option value="tsv">制表符分隔表格 (.tsv)</option></optgroup>
             <optgroup label="开发文本">{developerFormats.map(format => <option key={format} value={format}>{format.toUpperCase()} (.{format})</option>)}</optgroup>
           </select></label>
         </>}
         {modal.kind !== 'folder' && <p className="dialog-detail">{newFormat === 'csv' || newFormat === 'tsv' ? '此格式仅保存单张表格数据，不保存格式和公式。' : newFormat === 'xlsx' ? '适合日常表格，可与 Excel 和其他表格软件交换。' : '将按所选格式自动添加文件后缀。'}</p>}
         <p className="dialog-detail">保存到：{destination() || nameOf(root ?? '')}</p>
-        <div className="dialog-actions"><button type="button" className="secondary" onClick={closeModal}>取消</button><button disabled={busy || !input.trim()} className="primary">创建</button></div>
+        <div className="dialog-actions"><button type="button" className="secondary" onClick={closeModal}>取消</button><button disabled={busy || (modal.kind === 'folder' && !input.trim())} className="primary">创建</button></div>
       </Dialog>}
       {modal?.type === 'rename' && <Dialog title="重命名" onClose={closeModal} error={error} onSubmit={event => rename(event, modal.entry)}>
         <label className="field">名称<input autoFocus value={input} onChange={event => { setInput(event.target.value); if (status !== 'error') setError('') }} /></label>

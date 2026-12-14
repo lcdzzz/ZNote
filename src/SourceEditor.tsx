@@ -1,7 +1,7 @@
 import { defaultKeymap, history, historyKeymap, isolateHistory } from '@codemirror/commands'
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
-import { Compartment, EditorState, StateEffect, StateField, Text } from '@codemirror/state'
+import { Compartment, EditorSelection, EditorState, StateEffect, StateField, Text } from '@codemirror/state'
 import {
   Decoration, drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers, placeholder,
 } from '@codemirror/view'
@@ -10,6 +10,7 @@ import { preserveTextEndings } from './textEndings'
 import { editorLanguages, syntaxStyles } from './textHighlight'
 import { getSelectedChunks } from './textMetrics'
 import { useLayoutEffect, useRef, type RefObject } from 'react'
+import { type ScrollPosition } from './scrollMemory'
 
 const lineWrapping = new Compartment()
 const readOnlyMode = new Compartment()
@@ -54,10 +55,12 @@ type Props = {
   matchIndex: number
   text: string
   selection: { anchor: number; head?: number }
+  initialScroll?: ScrollPosition
   wrap: boolean
   readOnly?: boolean
   scale: number
   editorRef: RefObject<SourceEditorHandle | null>
+  onScrollChange?: (pos: ScrollPosition) => void
   onChange: (text: string) => void
   onSelectionChange?: (chunks: string[] | undefined) => void
   onPasteFiles: (files: File[]) => void
@@ -66,7 +69,13 @@ type Props = {
 export default function SourceEditor(props: Props) {
   const host = useRef<HTMLDivElement>(null)
   const viewRef = useRef<EditorView>(null)
-  const initial = useRef({ text: props.text, selection: props.selection, wrap: props.wrap, readOnly: props.readOnly })
+  const initial = useRef({
+    text: props.text,
+    selection: props.selection,
+    initialScroll: props.initialScroll,
+    wrap: props.wrap,
+    readOnly: props.readOnly,
+  })
   const callbacks = useRef(props)
   callbacks.current = props
   const { editorRef, wrap } = props
@@ -74,10 +83,13 @@ export default function SourceEditor(props: Props) {
   useLayoutEffect(() => {
     const parent = host.current
     if (!parent) return
-    const { text, selection, wrap, readOnly } = initial.current
+    const { text, selection, initialScroll, wrap, readOnly } = initial.current
     const restoreEndings = preserveTextEndings(text)
+    const anchor = Math.min(selection.anchor, text.length)
+    const head = Math.min(selection.head ?? anchor, text.length)
     const state = EditorState.create({
       doc: text,
+      selection: { anchor, head },
       extensions: [
         sourceSearch,
         lineNumbers(),
@@ -117,18 +129,54 @@ export default function SourceEditor(props: Props) {
       caret: () => view.state.selection.main.head,
       focus: () => view.focus(),
       insertLine: text => view.dispatch({ ...view.state.replaceSelection(Text.of(['', text, ''])), scrollIntoView: true }),
-      reveal: (from, to) => view.dispatch({ selection: { anchor: from, head: to }, scrollIntoView: true }),
+      reveal: (from, to) => view.dispatch({
+        selection: { anchor: from, head: to },
+        effects: EditorView.scrollIntoView(EditorSelection.range(from, to), { y: 'center' }),
+      }),
       replace: (matches, replacement) => view.dispatch({
         changes: matches.map(match => ({ ...match, insert: replacement })),
         userEvent: 'input.replace',
         annotations: isolateHistory.of('full'),
       }),
     }
-    const anchor = Math.min(selection.anchor, state.doc.length)
-    const head = Math.min(selection.head ?? anchor, state.doc.length)
-    editorRef.current.reveal(anchor, head)
-    view.focus()
+    let restoring = !!initialScroll
+    const saveScroll = () => {
+      if (restoring || !view.scrollDOM.isConnected || view.scrollDOM.clientHeight === 0) return
+      callbacks.current.onScrollChange?.({ top: view.scrollDOM.scrollTop, left: view.scrollDOM.scrollLeft })
+    }
+    const stopRestoring = () => { restoring = false }
+    view.scrollDOM.addEventListener('scroll', saveScroll, { passive: true })
+    view.scrollDOM.addEventListener('wheel', stopRestoring, { passive: true, once: true })
+    view.scrollDOM.addEventListener('pointerdown', stopRestoring, { passive: true, once: true })
+    view.dom.addEventListener('keydown', stopRestoring, { passive: true, once: true })
+    let restoreFrame = 0
+    if (initialScroll) {
+      view.scrollDOM.scrollTop = initialScroll.top
+      view.scrollDOM.scrollLeft = initialScroll.left
+      view.contentDOM.focus({ preventScroll: true })
+      restoreFrame = requestAnimationFrame(() => {
+        if (!restoring) return
+        view.scrollDOM.scrollTop = initialScroll.top
+        view.scrollDOM.scrollLeft = initialScroll.left
+        restoreFrame = requestAnimationFrame(() => {
+          if (restoring) {
+            view.scrollDOM.scrollTop = initialScroll.top
+            view.scrollDOM.scrollLeft = initialScroll.left
+          }
+          restoring = false
+        })
+      })
+    } else {
+      editorRef.current.reveal(anchor, head)
+      view.focus()
+    }
     return () => {
+      cancelAnimationFrame(restoreFrame)
+      saveScroll()
+      view.scrollDOM.removeEventListener('scroll', saveScroll)
+      view.scrollDOM.removeEventListener('wheel', stopRestoring)
+      view.scrollDOM.removeEventListener('pointerdown', stopRestoring)
+      view.dom.removeEventListener('keydown', stopRestoring)
       editorRef.current = null
       viewRef.current = null
       view.destroy()

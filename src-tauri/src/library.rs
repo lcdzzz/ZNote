@@ -271,19 +271,43 @@ pub fn create(root: &Path, parent: &str, name: &str, kind: &str, data: &str) -> 
     Ok(relative_path(root, &path))
 }
 
-pub fn create_untitled(root: &Path, parent: &str) -> Result<String> {
+pub fn create_untitled(
+    root: &Path,
+    parent: &str,
+    format: Option<&str>,
+    data: Option<&str>,
+) -> Result<String> {
     let parent = safe_path(root, Path::new(parent), false)?;
+    let format = format
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("txt")
+        .to_ascii_lowercase();
+    if document_kind(&format) != Some("text")
+        && !matches!(format.as_str(), "md" | "xlsx" | "csv" | "tsv")
+    {
+        return Err("不支持新建此文件格式。".into());
+    }
+    let bytes = match data {
+        Some(encoded) if !encoded.is_empty() => decode(encoded)?,
+        _ => Vec::new(),
+    };
+    let base = if matches!(format.as_str(), "xlsx" | "csv" | "tsv") {
+        "未命名表格"
+    } else {
+        "未命名笔记"
+    };
     for number in 1..=10_000 {
         let filename = if number == 1 {
-            "未命名笔记.md".to_owned()
+            format!("{base}.{format}")
         } else {
-            format!("未命名笔记 {number}.md")
+            format!("{base} {number}.{format}")
         };
         let path = parent.join(filename);
         if fs::symlink_metadata(&path).is_ok() {
             continue;
         }
-        match atomic_write(&path, b"", true) {
+        match atomic_write(&path, &bytes, true) {
             Ok(()) => return Ok(relative_path(root, &path)),
             Err(_) if fs::symlink_metadata(&path).is_ok() => continue,
             Err(error) => return Err(error),

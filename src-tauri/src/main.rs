@@ -54,7 +54,7 @@ impl LibraryState {
             }
         }
         recent.insert(0, path.clone());
-        recent.truncate(12);
+        recent.truncate(20);
         let bytes = serde_json::to_vec(&recent).map_err(|error| error.to_string())?;
         library::atomic_write(
             &self.preference.with_file_name("library-recent.json"),
@@ -71,6 +71,31 @@ impl LibraryState {
             return Err("请通过文件夹选择器添加此笔记库。".into());
         }
         self.select(PathBuf::from(path))
+    }
+
+    fn remove_recent(&self, path: &str) -> Result<Vec<String>> {
+        let current = self
+            .root
+            .lock()
+            .map_err(|error| error.to_string())?
+            .as_deref()
+            .and_then(std::path::Path::to_str)
+            .map(str::to_owned);
+        if current.as_deref() == Some(path) {
+            return Ok(self.recent());
+        }
+        let mut recent = self.recent();
+        recent.retain(|item| item != path);
+        if let Some(parent) = self.preference.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let bytes = serde_json::to_vec(&recent).map_err(|error| error.to_string())?;
+        library::atomic_write(
+            &self.preference.with_file_name("library-recent.json"),
+            &bytes,
+            false,
+        )?;
+        Ok(recent)
     }
 
     fn with_root<T>(&self, action: impl FnOnce(&std::path::Path) -> Result<T>) -> Result<T> {
@@ -120,6 +145,26 @@ fn switch_library(state: State<LibraryState>, path: String) -> Result<String> {
 }
 
 #[tauri::command]
+fn remove_recent_library(state: State<LibraryState>, path: String) -> Result<Vec<String>> {
+    state.remove_recent(&path)
+}
+
+#[tauri::command]
+fn reveal_library(state: State<LibraryState>) -> Result<()> {
+    state.with_root(|root| {
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(root)
+            .status()
+            .map_err(|error| error.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("无法打开工作区目录。".into())
+        }
+    })
+}
+
+#[tauri::command]
 fn list_entries(state: State<LibraryState>) -> Result<Vec<Entry>> {
     state.with_root(library::tree)
 }
@@ -136,8 +181,15 @@ fn create_entry(
 }
 
 #[tauri::command]
-fn create_untitled(state: State<LibraryState>, parent: String) -> Result<String> {
-    state.with_root(|root| library::create_untitled(root, &parent))
+fn create_untitled(
+    state: State<LibraryState>,
+    parent: String,
+    format: Option<String>,
+    data: Option<String>,
+) -> Result<String> {
+    state.with_root(|root| {
+        library::create_untitled(root, &parent, format.as_deref(), data.as_deref())
+    })
 }
 
 #[tauri::command]
@@ -355,6 +407,8 @@ fn main() {
             select_library,
             recent_libraries,
             switch_library,
+            remove_recent_library,
+            reveal_library,
             list_entries,
             create_entry,
             create_untitled,
@@ -654,18 +708,23 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(folder.path()).unwrap();
         library::create(&root, "", "project", "folder", "").unwrap();
-        let existing = root.join("project/未命名笔记.md");
+        let existing = root.join("project/未命名笔记.txt");
         fs::write(&existing, b"existing").unwrap();
         assert_eq!(
-            library::create_untitled(&root, "project").unwrap(),
-            "project/未命名笔记 2.md"
+            library::create_untitled(&root, "project", None, None).unwrap(),
+            "project/未命名笔记 2.txt"
         );
         assert_eq!(
-            library::create_untitled(&root, "project").unwrap(),
-            "project/未命名笔记 3.md"
+            library::create_untitled(&root, "project", Some("txt"), None).unwrap(),
+            "project/未命名笔记 3.txt"
+        );
+        assert_eq!(
+            library::create_untitled(&root, "project", Some("md"), None).unwrap(),
+            "project/未命名笔记.md"
         );
         assert_eq!(fs::read(existing).unwrap(), b"existing");
-        assert!(library::create_untitled(&root, "..").is_err());
+        assert!(library::create_untitled(&root, "..", None, None).is_err());
+        assert!(library::create_untitled(&root, "project", Some("exe"), None).is_err());
     }
 
     #[test]

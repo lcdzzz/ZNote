@@ -7,6 +7,7 @@ import {
 } from 'react'
 import { displayName, explain, type SearchTarget } from './api'
 import FindBar from './FindBar'
+import { sheetViewMemory } from './scrollMemory'
 import { useFindShortcut } from './documentFind'
 import { literalPattern } from './textSearch'
 import { findSheetCells } from './sheetSearch'
@@ -59,7 +60,8 @@ export default function SheetEditor({ scale, readOnly, target, path, bytes, text
   const [busy, setBusy] = useState(false)
   const [viewport, setViewport] = useState({ top: 0, left: 0, width: 1000, height: 640 })
   const scrollFrame = useRef<number | null>(null)
-  const revealActive = useRef(false)
+  const revealActive = useRef<false | 'nearest' | 'center'>(false)
+  const restoredScroll = useRef(false)
   const cancelBarBlur = useRef(false)
   const [gridRevision, redraw] = useState(0)
   const findInput = useRef<HTMLInputElement>(null)
@@ -98,7 +100,7 @@ export default function SheetEditor({ scale, readOnly, target, path, bytes, text
       && previous.width === next.width && previous.height === next.height ? previous : next)
   }
 
-  function scrollToCell(cell: Coord) {
+  function scrollToCell(cell: Coord, center = false) {
     const container = grid.current
     if (!container) return
     const row = (cell.row - 1) * ROW_HEIGHT
@@ -106,6 +108,11 @@ export default function SheetEditor({ scale, readOnly, target, path, bytes, text
     const columnWidth = offsets[cell.col] - col
     const height = container.clientHeight - HEADER_HEIGHT
     const width = container.clientWidth - GUTTER_WIDTH
+    if (center) {
+      container.scrollTop = Math.max(0, row - (height - ROW_HEIGHT) / 2)
+      container.scrollLeft = Math.max(0, col - (width - columnWidth) / 2)
+      return
+    }
     if (row < container.scrollTop) container.scrollTop = row
     else if (row + ROW_HEIGHT > container.scrollTop + height) container.scrollTop = row + ROW_HEIGHT - height
     if (col < container.scrollLeft) container.scrollLeft = col
@@ -119,7 +126,16 @@ export default function SheetEditor({ scale, readOnly, target, path, bytes, text
     measureGrid()
     const resize = new ResizeObserver(measureGrid)
     resize.observe(container)
-    const focus = requestAnimationFrame(() => container.focus({ preventScroll: true }))
+    const saved = !target && !restoredScroll.current ? sheetViewMemory.get(path) : undefined
+    const focus = requestAnimationFrame(() => {
+      if (saved && grid.current) {
+        restoredScroll.current = true
+        grid.current.scrollTop = saved.top
+        grid.current.scrollLeft = saved.left
+        measureGrid()
+      }
+      container.focus({ preventScroll: true })
+    })
     return () => {
       resize.disconnect()
       cancelAnimationFrame(focus)
@@ -131,9 +147,10 @@ export default function SheetEditor({ scale, readOnly, target, path, bytes, text
   }, [loaded])
 
   useLayoutEffect(() => {
-    if (!revealActive.current) return
+    const mode = revealActive.current
+    if (!mode) return
     revealActive.current = false
-    scrollToCell(active)
+    scrollToCell(active, mode === 'center')
     measureGrid()
   }, [active, sheetId])
 
@@ -163,6 +180,17 @@ export default function SheetEditor({ scale, readOnly, target, path, bytes, text
       serialize.current = file.serialize
       sheetLabels.current = file.labels ?? new Map()
       currentBook.current = file.book
+      const saved = !target ? sheetViewMemory.get(path) : undefined
+      if (saved) {
+        if (saved.sheetId !== undefined && file.book.worksheets.some(item => item.id === saved.sheetId)) {
+          setSheetId(saved.sheetId)
+        }
+        if (saved.row !== undefined && saved.col !== undefined) {
+          const pos = { row: saved.row, col: saved.col }
+          setActive(pos)
+          setAnchor(pos)
+        }
+      }
       setBook(file.book)
     }).catch(error => { if (!cancelled) setError(explain(error)) })
     return () => { cancelled = true }
@@ -264,7 +292,7 @@ export default function SheetEditor({ scale, readOnly, target, path, bytes, text
     const worksheet = book?.worksheets[location.sheet]
     if (!worksheet) return
     setSheetId(worksheet.id)
-    move(location.row, location.col)
+    move(location.row, location.col, false, 'center')
   }
 
   useEffect(() => {
@@ -371,9 +399,9 @@ export default function SheetEditor({ scale, readOnly, target, path, bytes, text
     if (sheet && sheet.rowCount > 2) layoutMutation(sheet => sortWorksheetRows(sheet, active.col))
   }
 
-  function move(row: number, col: number, extend = false, reveal = true) {
+  function move(row: number, col: number, extend = false, reveal: boolean | 'nearest' | 'center' = true) {
     const position = { row: Math.min(MAX_ROWS, Math.max(1, row)), col: Math.min(MAX_COLS, Math.max(1, col)) }
-    revealActive.current = reveal
+    revealActive.current = reveal === true ? 'nearest' : reveal
     setActive(position)
     if (!extend) setAnchor(position)
   }
@@ -393,6 +421,15 @@ export default function SheetEditor({ scale, readOnly, target, path, bytes, text
         }
       }
       measureGrid()
+      if (container && container.clientHeight > 0) {
+        sheetViewMemory.set(path, {
+          top: container.scrollTop,
+          left: container.scrollLeft,
+          sheetId: sheet?.id,
+          row: active.row,
+          col: active.col,
+        })
+      }
     })
   }
 

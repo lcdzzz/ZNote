@@ -8,6 +8,7 @@ import FindBar from './FindBar'
 import WordCount from './WordCount'
 import { countWords } from './textMetrics'
 import { WrapButton, type TextWrap } from './viewControls'
+import { officeViewMemory } from './scrollMemory'
 
 export default function OfficePreview({ path, target, textWrap }: { path: string; target?: SearchTarget; textWrap: TextWrap }) {
   const [sections, setSections] = useState<string[]>()
@@ -16,6 +17,8 @@ export default function OfficePreview({ path, target, textWrap }: { path: string
   const [index, setIndex] = useState(0)
   const input = useRef<HTMLInputElement>(null)
   const currentMark = useRef<HTMLElement>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const restoringScroll = useRef(false)
   const matches = useMemo(() => (sections ?? []).flatMap((section, sectionIndex) =>
     literalMatches(section, query).map(range => ({ ...range, section: sectionIndex }))), [sections, query])
   const matchIndex = Math.min(index, Math.max(0, matches.length - 1))
@@ -43,6 +46,20 @@ export default function OfficePreview({ path, target, textWrap }: { path: string
     if (find) currentMark.current?.scrollIntoView({ block: 'center' })
   }, [find, matches, matchIndex])
 
+  useEffect(() => {
+    if (!sections || target) return
+    const saved = officeViewMemory.get(path)
+    const el = scrollRef.current
+    if (!saved || !el) return
+    restoringScroll.current = true
+    const frame = requestAnimationFrame(() => {
+      el.scrollTop = saved.top
+      el.scrollLeft = saved.left
+      restoringScroll.current = false
+    })
+    return () => { cancelAnimationFrame(frame); restoringScroll.current = false }
+  }, [sections, path, target])
+
   function startFind() {
     setFind(true)
     requestAnimationFrame(() => { input.current?.focus(); input.current?.select() })
@@ -64,7 +81,12 @@ export default function OfficePreview({ path, target, textWrap }: { path: string
       onChange={value => { setQuery(value); setIndex(0) }}
       onNext={step => { if (matches.length) setIndex((matchIndex + step + matches.length) % matches.length) }}
       onClose={() => setFind(false)} />}
-    <div className="preview-scroll office-preview" data-wrap={textWrap.wrap} tabIndex={0} data-editor-focus>
+    <div ref={scrollRef} className="preview-scroll office-preview" data-wrap={textWrap.wrap} tabIndex={0} data-editor-focus
+      onScroll={event => {
+        if (restoringScroll.current) return
+        const el = event.currentTarget
+        if (el.clientHeight > 0) officeViewMemory.set(path, { top: el.scrollTop, left: el.scrollLeft })
+      }}>
       {sections.map((section, sectionIndex) => {
         if (!section.trim()) return null
         let offset = 0
